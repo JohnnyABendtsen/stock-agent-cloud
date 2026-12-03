@@ -189,63 +189,20 @@ def main() -> None:
     df = to_dataframe(visible)
     df = df.drop(columns=["Ticker"], errors="ignore")  # hidden in the desktop app too
 
-    # Plain HTML table with narrow (content-width) columns and an always-visible,
-    # explicitly styled horizontal scrollbar — st.dataframe's own grid component
-    # only scrolls via shift+wheel with no visible drag handle, which wasn't
-    # usable. Trade-off: no click-to-sort-by-column here (unlike the desktop
-    # app) since this is a static table, not the interactive grid widget.
-    #
-    # Paginated (fixed page size) rather than rendering all rows as HTML at
-    # once — tested and confirmed: the full ~5,400-row table as raw HTML froze
-    # the browser tab solid (even `document.title` stopped responding for 45s+).
-    # glide-data-grid (st.dataframe) avoids this via virtualization; a plain
-    # HTML table has no such thing, so row count must stay small per render.
-    _PAGE_SIZE = 50
-    n_pages = max(1, -(-len(df) // _PAGE_SIZE))  # ceil div
-    if "stock_page" not in st.session_state:
-        st.session_state.stock_page = 1
-    st.session_state.stock_page = min(st.session_state.stock_page, n_pages)
-
-    pcol1, pcol2, pcol3 = st.columns([1, 2, 1])
-    with pcol1:
-        if st.button("◀ Previous", disabled=st.session_state.stock_page <= 1):
-            st.session_state.stock_page -= 1
-    with pcol3:
-        if st.button("Next ▶", disabled=st.session_state.stock_page >= n_pages):
-            st.session_state.stock_page += 1
-    with pcol2:
-        st.markdown(
-            f"<div style='text-align:center'>Page {st.session_state.stock_page} of {n_pages} "
-            f"({len(df)} rows, {_PAGE_SIZE}/page)</div>",
-            unsafe_allow_html=True,
-        )
-
-    start = (st.session_state.stock_page - 1) * _PAGE_SIZE
-    page_df = df.iloc[start:start + _PAGE_SIZE]
-
-    # Explicit 2-decimal format per column — lost when switching off
-    # st.dataframe's NumberColumn(format="%.2f"); pandas' default to_html()
-    # otherwise shows up to 6 decimals (e.g. "10.000000" instead of "10.00").
-    # Same column set already verified against the desktop app earlier
-    # (display_format._ROUND2_COLS | _PCT_COLS, translated key -> label).
+    # Explicit 2-decimal format per column — same column set already verified
+    # against the desktop app earlier (display_format._ROUND2_COLS | _PCT_COLS,
+    # translated key -> label).
     _key_to_label = dict(fmt.COLUMNS)
     _two_decimal_labels = {
         _key_to_label[k] for k in (fmt._ROUND2_COLS | fmt._PCT_COLS) if k in _key_to_label
     }
-    fmt_map = {col: "{:.2f}" for col in page_df.columns if col in _two_decimal_labels}
-    html_table = style_table(page_df).format(fmt_map, na_rep="").hide(axis="index").to_html()
+    fmt_map = {col: "{:.2f}" for col in df.columns if col in _two_decimal_labels}
+    styled = style_table(df).format(fmt_map, na_rep="")
 
-    # Fixed pixel widths per column — content too long to fit is clipped with
-    # an ellipsis instead of forcing the column (and the whole table) wider,
-    # same as the desktop's Fixed column-resize mode. Built from df.columns
-    # (fixed, known order), so it doesn't depend on guessing pixel position
-    # by hand.
-    # Every genuine number field gets the exact same width — PS/PB/EPS and
-    # ROE Consistency/Insider Own. were in their own (narrower/wider) groups
-    # before, which visibly broke the grid's alignment; user caught it on a
-    # screenshot. Text/label columns (Cheap/Mid/Expensive, stable/improving/
-    # declining) stay in their own slightly wider group since they hold words,
-    # not numbers.
+    # Same exact pixel widths as the previous static HTML table — every genuine
+    # number field gets the same width; Name/Industry are wider (hold text);
+    # trend/valuation-label columns get their own slightly wider group; user
+    # explicitly asked to keep these widths unchanged when switching widgets.
     _W48 = {
         "PE", "PE0", "PE1", "Rating", "Currency", "Exchange", "Div %", "Div",
         "FCF %", "D/E", "FCF", "ROE 5yr %", "EPS Growth 5yr %", "Rev Growth 5yr %",
@@ -264,54 +221,24 @@ def main() -> None:
         if label == "Updated": return _W_UPDATED
         return _DEFAULT_W
 
-    # <colgroup> is the authoritative, browser-consistent way to fix column
-    # widths on a table-layout:fixed table — nth-child width rules on th/td
-    # measured 2-9px off their intended value (pandas Styler's own inline
-    # per-cell styles were interfering); colgroup isn't subject to that.
-    colgroup = "<colgroup>" + "".join(
-        f'<col style="width:{_col_width(col)}px">' for col in page_df.columns
-    ) + "</colgroup>"
-    _table_open_end = html_table.index(">", html_table.index("<table")) + 1
-    html_table = html_table[:_table_open_end] + colgroup + html_table[_table_open_end:]
+    column_config = {
+        col: st.column_config.Column(width=_col_width(col)) for col in df.columns
+    }
 
-    # table-layout:fixed only honors colgroup widths exactly when the table's
-    # own width is an explicit total, not "auto" — with "auto" the browser let
-    # columns balloon far past their <col> widths (measured 46-258px against
-    # a 48/57/150px spec). box-sizing:border-box is needed too, otherwise
-    # th/td padding (4px 8px) adds on top of the specified width instead of
-    # being included in it.
-    _table_total_w = sum(_col_width(col) for col in page_df.columns)
-
-    st.markdown(
-        f"""
-        <style>
-        .stock-table-wrap {{
-            overflow-x: scroll;
-            overflow-y: auto;
-            max-height: 700px;
-            border: 1px solid #ddd;
-        }}
-        .stock-table-wrap::-webkit-scrollbar {{ height: 16px; }}
-        .stock-table-wrap::-webkit-scrollbar-track {{ background: #f0f0f0; }}
-        .stock-table-wrap::-webkit-scrollbar-thumb {{
-            background: #888; border-radius: 8px; border: 3px solid #f0f0f0;
-        }}
-        .stock-table-wrap::-webkit-scrollbar-thumb:hover {{ background: #555; }}
-        .stock-table-wrap table {{
-            border-collapse: collapse; font-size: 13px; table-layout: fixed; width: {_table_total_w}px;
-        }}
-        .stock-table-wrap th, .stock-table-wrap td {{
-            padding: 4px 8px; white-space: nowrap; border-bottom: 1px solid #eee; text-align: left;
-            overflow: hidden; text-overflow: ellipsis; box-sizing: border-box;
-        }}
-        .stock-table-wrap th {{
-            position: sticky; top: 0; background: #fff; z-index: 1; border-bottom: 2px solid #ccc;
-        }}
-        </style>
-        """,
-        unsafe_allow_html=True,
+    # width="content" (not the default "stretch") keeps every column at its
+    # configured pixel width instead of the grid stretching them to fill the
+    # page — same visual width as before, just in the sortable grid widget.
+    # All rows at once (not paginated): glide-data-grid virtualizes rendering,
+    # so it doesn't freeze the browser the way the old raw-HTML table did at
+    # full row count — and it means a column sort applies to the whole table,
+    # not just one page of it.
+    st.dataframe(
+        styled,
+        width="content",
+        height=700,
+        hide_index=True,
+        column_config=column_config,
     )
-    st.markdown(f'<div class="stock-table-wrap">{html_table}</div>', unsafe_allow_html=True)
 
     st.download_button(
         "Export to Excel (CSV)",
