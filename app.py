@@ -148,6 +148,11 @@ def main() -> None:
     st.title("Stock Analyzer — Warren Buffett Criteria")
 
     rows = load_rows()
+    # A ticker whose last fetch was blocked/incomplete keeps its old row rather
+    # than being overwritten — but if it never had a good fetch at all, that row
+    # has no exchange. Hide those from the site (they're still in the DB and the
+    # fetch_failures log for investigation) rather than show a blank/junk entry.
+    rows = [r for r in rows if r.get("exchange")]
     dyn_options = load_dynamic_options()
 
     if not rows:

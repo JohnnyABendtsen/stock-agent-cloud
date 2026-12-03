@@ -8,7 +8,6 @@ resulting data/stocks.db committed back to the repo by the workflow.
 import logging
 import sys
 import time
-from datetime import datetime
 
 from config import BASE_DIR
 from data import database, fetcher, markets_config
@@ -26,7 +25,6 @@ log = logging.getLogger("update_data")
 
 def main() -> int:
     started = time.monotonic()
-    run_start = datetime.now().astimezone()
 
     database.initialize_db()
 
@@ -60,7 +58,15 @@ def main() -> int:
         if done % 200 == 0 or done == total:
             log.info("Fetch progress: %d/%d", done, total)
 
-    rows = fetcher.fetch_all(all_tickers, progress_callback=on_progress)
+    rows, blocked = fetcher.fetch_all(all_tickers, progress_callback=on_progress)
+    if blocked:
+        # Never deleted, never overwritten — these tickers just keep whatever data
+        # they already had, and get tried again as part of tomorrow's full refresh.
+        # Logged here (fetch_failures table) so they can be found and investigated.
+        database.log_fetch_failures(blocked, reason="blocked/incomplete fetch")
+        log.warning("%d tickers blocked/incomplete this run (kept old data, logged): %s",
+                    len(blocked), blocked)
+
     scored = engine.score_all(rows, weights)
     for row in scored:
         database.upsert_stock(row)
@@ -69,7 +75,6 @@ def main() -> int:
     database.run_log_finish(run_id, count)
 
     if count > 0:
-        database.clear_stale_stocks(enabled, run_start)
         markets_config.save_last_downloaded(enabled)
 
     new_industries = database.sync_industry_benchmarks()

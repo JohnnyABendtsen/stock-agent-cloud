@@ -106,6 +106,13 @@ def initialize_db() -> None:
                 markets      TEXT,
                 stock_count  INTEGER
             );
+
+            CREATE TABLE IF NOT EXISTS fetch_failures (
+                ticker    TEXT NOT NULL,
+                run_date  TEXT NOT NULL,
+                reason    TEXT,
+                PRIMARY KEY (ticker, run_date)
+            );
         """)
     _migrate()
     _seed_industry_pe()
@@ -183,32 +190,27 @@ def write_all_snapshots() -> None:
         write_daily_snapshot(ticker)
 
 
-def clear_stale_stocks(markets: set[str], since) -> None:
-    """Delete tickers that belong to the given markets but were NOT updated since `since`.
-    Used after a successful fetch to remove delisted stocks without pre-clearing the DB."""
-    from datetime import timezone
-    # Convert to UTC and format as "+00:00" to match last_updated format in DB
-    if hasattr(since, "tzinfo"):
-        if since.tzinfo is None:
-            since = since.astimezone(timezone.utc)
-        else:
-            since = since.astimezone(timezone.utc)
-    cutoff = since.strftime("%Y-%m-%dT%H:%M:%S+00:00") if hasattr(since, "strftime") else str(since)
-    patterns: list[str] = []
-    include_us = bool(markets & _US_MARKET_KEYS)
-    for key in markets:
-        patterns.extend(_MARKET_TICKER_PATTERNS.get(key, []))
+def log_fetch_failures(tickers: list[str], reason: str) -> None:
+    """Record tickers whose fetch failed (blocked/incomplete) this run, for later
+    investigation. Never deletes or overwrites existing stock data — a failed
+    fetch just means that ticker keeps whatever data it already had."""
+    if not tickers:
+        return
+    today = date.today().isoformat()
     with get_connection() as conn:
-        for p in patterns:
-            conn.execute(
-                "DELETE FROM stocks WHERE ticker LIKE ? AND (last_updated IS NULL OR last_updated < ?)",
-                (p, cutoff),
-            )
-        if include_us:
-            conn.execute(
-                "DELETE FROM stocks WHERE ticker NOT LIKE '%.%' AND (last_updated IS NULL OR last_updated < ?)",
-                (cutoff,),
-            )
+        conn.executemany(
+            """INSERT INTO fetch_failures (ticker, run_date, reason) VALUES (?, ?, ?)
+               ON CONFLICT(ticker, run_date) DO UPDATE SET reason = excluded.reason""",
+            [(t, today, reason) for t in tickers],
+        )
+
+
+def fetch_recent_failures(limit: int = 500) -> list[dict]:
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM fetch_failures ORDER BY run_date DESC, ticker LIMIT ?", (limit,)
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def clear_all_stocks() -> None:

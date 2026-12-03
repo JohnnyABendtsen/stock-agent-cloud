@@ -353,10 +353,45 @@ def _analyst_pe(price: float | None, ee, year_key: str) -> float | None:
     return None
 
 
-def fetch_ticker(ticker: str, _attempt: int = 1) -> dict | None:
-    """Fetch all required data for a single ticker. Returns None if below cap filter.
+class FetchBlocked(Exception):
+    """Raised when Yahoo blocked/throttled this request (e.g. 401 Invalid Crumb, or
+    an empty/partial response with no clear "ticker doesn't exist" signal) — as
+    opposed to a ticker that genuinely doesn't exist (404), which is a permanent,
+    clean drop. The caller should queue the ticker for a later retry rather than
+    treat it as "no such stock"."""
 
-    Retries up to 3 times with back-off when Yahoo returns empty data (rate-limit).
+
+_NOT_FOUND_MARKERS = (
+    "404", "not found", "no fundamentals data", "possibly delisted",
+    "no data found", "no price data found",
+)
+
+
+def _looks_not_found(exc: Exception) -> bool:
+    return any(m in str(exc).lower() for m in _NOT_FOUND_MARKERS)
+
+
+def _reset_yf_session() -> None:
+    """Force yfinance to re-mint its crumb/cookie on the next request.
+
+    yfinance caches the crumb for the lifetime of the process (a module-level
+    singleton) — if Yahoo invalidates it mid-run, every subsequent request keeps
+    failing the exact same way for the rest of the run, since nothing ever clears
+    the stale cached value. Clearing it here forces a fresh mint on next use.
+    """
+    try:
+        from yfinance.data import YfData
+        YfData()._crumb = None
+    except Exception:
+        pass
+
+
+def fetch_ticker(ticker: str, _attempt: int = 1) -> dict | None:
+    """Fetch all required data for a single ticker. Returns None if below cap filter
+    or if Yahoo confirms the ticker doesn't exist (permanent, clean drop).
+
+    Raises FetchBlocked if Yahoo appears to be blocking/throttling this session —
+    the caller should retry later rather than save partial/corrupt data.
     """
     # Spread concurrent requests to reduce Yahoo rate-limit hits
     if _attempt == 1:
@@ -378,15 +413,24 @@ def fetch_ticker(ticker: str, _attempt: int = 1) -> dict | None:
         # --- Full info fetch for fundamental data ---
         try:
             info = t.info or {}
-        except Exception:
+        except Exception as exc:
+            if _looks_not_found(exc):
+                return None  # ticker genuinely doesn't exist — not a retry case
             info = {}
 
-        # Empty info = rate-limited. Retry up to 3 times with backoff.
-        if not info:
+        # Empty OR missing "exchange" — the one field every real, currently-quoted
+        # stock always has (unlike longName/shortName, which some legitimately
+        # listed equities lack entirely, e.g. ANAU.L, ASBA) — means Yahoo is
+        # blocking/degrading this session rather than the ticker being invalid.
+        # Retry with a fresh crumb, then give up by raising rather than silently
+        # saving a partial row.
+        complete = bool(info) and bool(_safe(info, "exchange"))
+        if not complete:
             if _attempt < 3:
+                _reset_yf_session()
                 time.sleep(_attempt * 2 + random.uniform(0, 1))
                 return fetch_ticker(ticker, _attempt=_attempt + 1)
-            return None  # give up after 3 attempts
+            raise FetchBlocked(ticker)
 
         # Validate exchange matches ticker suffix — skip if Yahoo returns wrong market
         _SUFFIX_EXCHANGES = {
@@ -482,21 +526,33 @@ def fetch_ticker(ticker: str, _attempt: int = 1) -> dict | None:
             "stock_rating": None,
             "last_updated": now,
         }
+    except FetchBlocked:
+        raise
     except Exception as exc:
-        log.debug("Failed to fetch %s: %s", ticker, exc)
-        return None
+        if _looks_not_found(exc):
+            return None
+        if _attempt < 3:
+            _reset_yf_session()
+            time.sleep(_attempt * 2 + random.uniform(0, 1))
+            return fetch_ticker(ticker, _attempt=_attempt + 1)
+        raise FetchBlocked(ticker) from exc
 
 
 def fetch_all(
     tickers: list[str],
     progress_callback=None,
-) -> list[dict]:
+) -> tuple[list[dict], list[str]]:
     """Fetch data for all tickers using a thread pool.
 
     progress_callback(done: int, total: int) is called after each ticker.
+
+    Returns (results, blocked) — `blocked` lists tickers whose fetch raised
+    FetchBlocked (Yahoo appears to be blocking/throttling this session) or any
+    other unexpected error. These are neither "good data" nor "confirmed not a
+    stock" — the caller should retry them later rather than treat them as either.
     """
     results = []
-    errors = 0
+    blocked: list[str] = []
     shuffled = list(tickers)
     random.shuffle(shuffled)
     total = len(shuffled)
@@ -506,21 +562,22 @@ def fetch_all(
         futures = {pool.submit(fetch_ticker, t): t for t in shuffled}
         for future in as_completed(futures):
             done += 1
+            ticker = futures[future]
             try:
                 row = future.result(timeout=FETCH_TIMEOUT_SECONDS)
                 if row is not None:
                     results.append(row)
             except Exception as exc:
-                errors += 1
-                log.debug("Future error for %s: %s", futures[future], exc)
+                blocked.append(ticker)
+                log.debug("Future error for %s: %s", ticker, exc)
             if progress_callback:
                 progress_callback(done, total)
             if done % 500 == 0:
-                log.info("Progress %d/%d — %d passed filter so far (%d errors)",
-                         done, total, len(results), errors)
+                log.info("Progress %d/%d — %d passed filter so far (%d blocked)",
+                         done, total, len(results), len(blocked))
 
     log.info(
-        "Done: %d/%d tickers → %d passed $1B filter, %d fetch errors, %d filtered out",
-        total, total, len(results), errors, total - len(results) - errors,
+        "Done: %d/%d tickers → %d passed $1B filter, %d blocked (will retry later), %d filtered out",
+        total, total, len(results), len(blocked), total - len(results) - len(blocked),
     )
-    return results
+    return results, blocked
