@@ -22,6 +22,20 @@ logging.basicConfig(
 )
 log = logging.getLogger("update_data")
 
+# A full daily run across every enabled market takes too long for a single
+# GitHub Actions job (6h hard cap) once US markets are included. The workflow
+# instead runs this script once per group, each as its own job — pass the
+# group name as the one CLI argument (e.g. `python update_data.py usa`); with
+# no argument, every enabled market runs in one go (manual/local use).
+MARKET_GROUPS = {
+    "europe": {
+        "amsterdam", "brussels", "cac40", "copenhagen", "dax40", "euronext_paris",
+        "ftse100", "helsinki", "lse_full", "luxembourg", "oslo", "stockholm",
+        "swiss_full", "xetra",
+    },
+    "usa": {"nasdaq_full", "nyse_full", "sp500"},
+}
+
 
 def main() -> int:
     started = time.monotonic()
@@ -32,6 +46,16 @@ def main() -> int:
     if not enabled:
         log.error("No markets selected in assets/selected_markets.json — nothing to fetch.")
         return 1
+
+    group = sys.argv[1] if len(sys.argv) > 1 else None
+    if group:
+        if group not in MARKET_GROUPS:
+            log.error("Unknown market group %r — expected one of %s", group, sorted(MARKET_GROUPS))
+            return 1
+        enabled = enabled & MARKET_GROUPS[group]
+        if not enabled:
+            log.info("Market group %r has no markets enabled in selected_markets.json — nothing to do.", group)
+            return 0
     log.info("Enabled markets: %s", sorted(enabled))
 
     run_id = database.run_log_start(enabled)
@@ -75,7 +99,10 @@ def main() -> int:
     database.run_log_finish(run_id, count)
 
     if count > 0:
-        markets_config.save_last_downloaded(enabled)
+        # Union with what's already recorded, not overwrite — the full daily
+        # refresh now runs as separate per-group jobs (see MARKET_GROUPS), each
+        # only touching its own slice of markets.
+        markets_config.save_last_downloaded(markets_config.load_last_downloaded() | enabled)
 
     new_industries = database.sync_industry_benchmarks()
     database.write_all_snapshots()
