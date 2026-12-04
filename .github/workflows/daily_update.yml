@@ -13,9 +13,33 @@ permissions:
   contents: write   # GITHUB_TOKEN is read-only by default; the commit-back step needs write
 
 jobs:
-  update-europe:
+  # Reads assets/selected_markets.json so the fetch matrix below always
+  # matches whatever's enabled there, without needing to edit this file too.
+  list-markets:
     runs-on: ubuntu-latest
-    timeout-minutes: 300   # full Europe fetch (~220 min observed), with headroom
+    outputs:
+      markets: ${{ steps.list.outputs.markets }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - id: list
+        run: echo "markets=$(python -c 'import json; print(json.dumps(json.load(open("assets/selected_markets.json"))))')" >> "$GITHUB_OUTPUT"
+
+  # One job per market, all running in parallel — each just fetches + scores
+  # its own tickers and uploads the result as an artifact. None of these jobs
+  # touch data/stocks.db, so there's nothing for them to race on.
+  fetch:
+    needs: list-markets
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        market: ${{ fromJson(needs.list-markets.outputs.markets) }}
 
     steps:
       - name: Checkout
@@ -29,33 +53,23 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run update (Europe)
-        run: python update_data.py europe
+      - name: Fetch market
+        run: python fetch_market.py ${{ matrix.market }} result.json
 
-      - name: Commit updated database
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add data/stocks.db assets/last_downloaded_markets.json
-          git diff --cached --quiet && echo "No changes to commit" || git commit -m "Automated data update (Europe) $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          # The run can take hours; something else may have pushed in the meantime.
-          # Merge in anything new, preferring our just-fetched data/stocks.db on conflict.
-          for i in 1 2 3; do
-            git fetch origin master
-            git merge origin/master --no-edit -X ours && break
-            git merge --abort || true
-            sleep 5
-          done
-          git push
+      - name: Upload result
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.market }}
+          path: result.json
+          retention-days: 1
 
-  # Runs only after update-europe has committed and pushed its data — each job
-  # gets its own fresh 6h GitHub Actions limit, and running them one after the
-  # other (not in parallel) avoids two jobs racing to push the same binary
-  # sqlite file and overwriting each other's work.
-  update-usa:
-    needs: update-europe
+  # Runs only after every per-market fetch job finishes — the one and only
+  # job that writes to data/stocks.db and commits, so there's no race between
+  # parallel jobs pushing the same binary sqlite file.
+  merge:
+    needs: fetch
     runs-on: ubuntu-latest
-    timeout-minutes: 300   # full USA fetch (~175 min estimated for ~6,700 tickers) + PE enrichment
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
@@ -69,8 +83,15 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run update (USA)
-        run: python update_data.py usa
+      - name: Download all market results
+        uses: actions/download-artifact@v4
+        with:
+          path: results
+          pattern: result-*
+          merge-multiple: true
+
+      - name: Merge results into database
+        run: python merge_market_results.py results
 
       - name: Fill in any still-missing PE0/PE1
         run: python enrich_pe.py
@@ -80,7 +101,9 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add data/stocks.db assets/last_downloaded_markets.json
-          git diff --cached --quiet && echo "No changes to commit" || git commit -m "Automated data update (USA) $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          git diff --cached --quiet && echo "No changes to commit" || git commit -m "Automated data update $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          # Something else may have pushed in the meantime (e.g. a manual run).
+          # Merge in anything new, preferring our just-fetched data/stocks.db on conflict.
           for i in 1 2 3; do
             git fetch origin master
             git merge origin/master --no-edit -X ours && break

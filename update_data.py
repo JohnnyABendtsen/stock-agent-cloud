@@ -1,9 +1,11 @@
 """Headless full data update — mirrors the desktop app's RefreshWorker, minus Qt.
 
 Runs the exact same fetch/score/save pipeline as the desktop app's "Update data"
-button, so GitHub Actions (or any server/cron) can refresh the shared database
-without any user's PC being on. Intended to be run on a schedule, then have the
-resulting data/stocks.db committed back to the repo by the workflow.
+button. Useful for a manual/local full refresh; the GitHub Actions workflow
+itself runs fetch_market.py (one market at a time, in parallel jobs) and
+merge_market_results.py instead, since a single run across every enabled
+market is too slow for one GitHub Actions job (6h hard cap) once US markets
+are included.
 """
 import logging
 import sys
@@ -22,20 +24,6 @@ logging.basicConfig(
 )
 log = logging.getLogger("update_data")
 
-# A full daily run across every enabled market takes too long for a single
-# GitHub Actions job (6h hard cap) once US markets are included. The workflow
-# instead runs this script once per group, each as its own job — pass the
-# group name as the one CLI argument (e.g. `python update_data.py usa`); with
-# no argument, every enabled market runs in one go (manual/local use).
-MARKET_GROUPS = {
-    "europe": {
-        "amsterdam", "brussels", "cac40", "copenhagen", "dax40", "euronext_paris",
-        "ftse100", "helsinki", "lse_full", "luxembourg", "oslo", "stockholm",
-        "swiss_full", "xetra",
-    },
-    "usa": {"nasdaq_full", "nyse_full", "sp500"},
-}
-
 
 def main() -> int:
     started = time.monotonic()
@@ -46,16 +34,6 @@ def main() -> int:
     if not enabled:
         log.error("No markets selected in assets/selected_markets.json — nothing to fetch.")
         return 1
-
-    group = sys.argv[1] if len(sys.argv) > 1 else None
-    if group:
-        if group not in MARKET_GROUPS:
-            log.error("Unknown market group %r — expected one of %s", group, sorted(MARKET_GROUPS))
-            return 1
-        enabled = enabled & MARKET_GROUPS[group]
-        if not enabled:
-            log.info("Market group %r has no markets enabled in selected_markets.json — nothing to do.", group)
-            return 0
     log.info("Enabled markets: %s", sorted(enabled))
 
     run_id = database.run_log_start(enabled)
@@ -99,9 +77,9 @@ def main() -> int:
     database.run_log_finish(run_id, count)
 
     if count > 0:
-        # Union with what's already recorded, not overwrite — the full daily
-        # refresh now runs as separate per-group jobs (see MARKET_GROUPS), each
-        # only touching its own slice of markets.
+        # Union with what's already recorded, not overwrite — the daily GitHub
+        # Actions workflow runs fetch_market.py/merge_market_results.py instead
+        # of this script, each merge only touching that day's fetched markets.
         markets_config.save_last_downloaded(markets_config.load_last_downloaded() | enabled)
 
     new_industries = database.sync_industry_benchmarks()
