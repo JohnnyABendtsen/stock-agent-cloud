@@ -54,13 +54,13 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Fetch market
-        run: python fetch_market.py ${{ matrix.market }} result.json
+        run: python fetch_market.py ${{ matrix.market }} result-${{ matrix.market }}.json
 
       - name: Upload result
         uses: actions/upload-artifact@v4
         with:
           name: result-${{ matrix.market }}
-          path: result.json
+          path: result-${{ matrix.market }}.json
           retention-days: 1
 
   # Runs only after every per-market fetch job finishes — the one and only
