@@ -9,7 +9,10 @@
   "helsinki",
   "lse_full",
   "luxembourg",
+  "nasdaq_full",
+  "nyse_full",
   "oslo",
+  "sp500",
   "stockholm",
   "swiss_full",
   "xetra"
