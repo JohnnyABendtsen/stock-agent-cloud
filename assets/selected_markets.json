@@ -1,19 +1,6 @@
 [
-  "amsterdam",
-  "brussels",
-  "cac40",
-  "copenhagen",
-  "dax40",
-  "euronext_paris",
-  "ftse100",
-  "helsinki",
-  "lse_full",
   "luxembourg",
-  "nasdaq_full",
-  "nyse_full",
-  "oslo",
-  "sp500",
-  "stockholm",
-  "swiss_full",
-  "xetra"
+  "brussels",
+  "dax40",
+  "cac40"
 ]

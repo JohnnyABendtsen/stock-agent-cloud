@@ -2,7 +2,7 @@ name: Update stock data
 
 on:
   schedule:
-    - cron: "0 5 * * *"
+    - cron: "0 21 * * *"   # 22:00 CET / 23:00 CEST
   workflow_dispatch: {}
 
 concurrency:
@@ -27,11 +27,16 @@ jobs:
         with:
           python-version: "3.12"
       - id: list
-        run: echo "markets=$(python -c 'import json; print(json.dumps(json.load(open("assets/selected_markets.json"))))')" >> "$GITHUB_OUTPUT"
+        run: echo "markets=$(python -c 'import json; m=json.load(open("assets/selected_markets.json")); print(json.dumps([{"market": x, "delay": i*90} for i, x in enumerate(m)]))')" >> "$GITHUB_OUTPUT"
 
   # One job per market, all running in parallel — each just fetches + scores
   # its own tickers and uploads the result as an artifact. None of these jobs
   # touch data/stocks.db, so there's nothing for them to race on.
+  #
+  # Each job sleeps (its index * 90s) before it starts fetching, so the 17
+  # jobs hit Yahoo's API in a staggered trickle instead of all 17 at once —
+  # firing simultaneously looked like a coordinated scrape to Yahoo and
+  # caused heavy throttling (~9,400 tickers blocked in one run).
   fetch:
     needs: list-markets
     runs-on: ubuntu-latest
@@ -39,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        market: ${{ fromJson(needs.list-markets.outputs.markets) }}
+        include: ${{ fromJson(needs.list-markets.outputs.markets) }}
 
     steps:
       - name: Checkout
@@ -52,6 +57,9 @@ jobs:
 
       - name: Install dependencies
         run: pip install -r requirements.txt
+
+      - name: Stagger start to avoid hammering Yahoo all at once
+        run: sleep ${{ matrix.delay }}
 
       - name: Fetch market
         run: python fetch_market.py ${{ matrix.market }} result-${{ matrix.market }}.json
