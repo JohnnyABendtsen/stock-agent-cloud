@@ -1,6 +1,10 @@
 """Combine all criteria scores into a single Stock Rating (1–10)."""
+import logging
+
 from scoring import moat, management, financials, valuation
 from scoring.weights import load as load_weights
+
+log = logging.getLogger(__name__)
 
 
 def score_stock(row: dict, weights: dict | None = None) -> dict:
@@ -32,5 +36,15 @@ def score_stock(row: dict, weights: dict | None = None) -> dict:
 
 
 def score_all(rows: list[dict], weights: dict | None = None) -> list[dict]:
+    """Score every row. A single row's unexpected scoring error is logged and
+    that row is skipped — never crashes the whole batch (which would silently
+    discard every other already-fetched row in it, e.g. a whole market in the
+    per-market workflow jobs)."""
     w = weights or load_weights()
-    return [score_stock(r, w) for r in rows]
+    scored = []
+    for r in rows:
+        try:
+            scored.append(score_stock(r, w))
+        except Exception:
+            log.exception("Scoring failed for %s — skipping this row.", r.get("ticker"))
+    return scored
