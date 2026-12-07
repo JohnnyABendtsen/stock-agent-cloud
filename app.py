@@ -6,6 +6,7 @@ data to refresh. Filter logic is byte-identical to the desktop app's Filters tab
 (reuses data.filters_config directly), so behaviour never drifts between the two.
 """
 import json
+import logging
 
 import pandas as pd
 import streamlit as st
@@ -13,7 +14,15 @@ import streamlit as st
 from data import database, filters_config
 import display_format as fmt
 
+log = logging.getLogger(__name__)
+
 st.set_page_config(page_title="Stock Analyzer — Warren Buffett Criteria", layout="wide")
+
+# Pandas Styler refuses to style a table above this many cells (default
+# 262,144) — the stock universe grew past that (rows × displayed columns)
+# once US markets were added, which crashed every page load. Raised well
+# above today's size so continued growth doesn't hit this again.
+pd.set_option("styler.render.max_elements", 2_000_000)
 
 
 @st.cache_data(ttl=300)
@@ -232,13 +241,28 @@ def main() -> None:
     # so it doesn't freeze the browser the way the old raw-HTML table did at
     # full row count — and it means a column sort applies to the whole table,
     # not just one page of it.
-    st.dataframe(
-        styled,
-        width="content",
-        height=700,
-        hide_index=True,
-        column_config=column_config,
-    )
+    # Never let a styling/rendering problem take the whole page down — the
+    # underlying data is still good even if the colored-cell Styler chokes on
+    # it (e.g. a pandas size limit, or a value the color rules don't expect).
+    # Worst case the user sees the table without the colored cells, not a
+    # crash screen with no data at all.
+    try:
+        st.dataframe(
+            styled,
+            width="content",
+            height=700,
+            hide_index=True,
+            column_config=column_config,
+        )
+    except Exception:
+        log.exception("Styled table failed to render — falling back to plain table.")
+        st.dataframe(
+            df,
+            width="content",
+            height=700,
+            hide_index=True,
+            column_config=column_config,
+        )
 
     st.download_button(
         "Export to Excel (CSV)",
