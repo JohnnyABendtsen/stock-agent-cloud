@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import numpy as np
 import yfinance as yf
 
-from config import MIN_MARKET_CAP_USD, FETCH_WORKERS, FETCH_TIMEOUT_SECONDS
+from config import FETCH_WORKERS, FETCH_TIMEOUT_SECONDS
 
 # Approximate local-currency → USD conversion rates (updated periodically)
 _FX_TO_USD: dict[str, float] = {
@@ -387,8 +387,9 @@ def _reset_yf_session() -> None:
 
 
 def fetch_ticker(ticker: str, _attempt: int = 1) -> dict | None:
-    """Fetch all required data for a single ticker. Returns None if below cap filter
-    or if Yahoo confirms the ticker doesn't exist (permanent, clean drop).
+    """Fetch all required data for a single ticker. Returns None only if Yahoo
+    confirms the ticker doesn't exist (permanent, clean drop) — no other filter
+    is applied here; every ticker that exists gets fetched and returned.
 
     Raises FetchBlocked if Yahoo appears to be blocking/throttling this session —
     the caller should retry later rather than save partial/corrupt data.
@@ -573,11 +574,11 @@ def fetch_all(
             if progress_callback:
                 progress_callback(done, total)
             if done % 500 == 0:
-                log.info("Progress %d/%d — %d passed filter so far (%d blocked)",
+                log.info("Progress %d/%d — %d fetched so far (%d blocked)",
                          done, total, len(results), len(blocked))
 
     log.info(
-        "Done: %d/%d tickers → %d passed $1B filter, %d blocked (will retry later), %d filtered out",
+        "Done: %d/%d tickers → %d fetched, %d blocked (will retry later), %d confirmed not found",
         total, total, len(results), len(blocked), total - len(results) - len(blocked),
     )
     return results, blocked
